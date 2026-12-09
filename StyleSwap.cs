@@ -6,6 +6,7 @@ using System.Reflection;
 using GamesByMalcs.Melvor2.Components.Characters;
 using GamesByMalcs.Melvor2.Components.Loadouts;
 using GamesByMalcs.Melvor2.Entities.Combat;
+using GamesByMalcs.Melvor2.GameMenus;
 using Godot;
 using MelvorModLoader;
 
@@ -24,8 +25,10 @@ public class StyleSwapMod : IMod
 
     ModContext ctx;
     bool enabled;
+    bool failed;
     int frame;
     CheckBox toggle;
+    CombatEntity boundCombat;
 
     // The enemy and enemy style the last decision was made for. A swap happens once per
     // change, so picking a loadout by hand mid-fight is not overridden.
@@ -44,18 +47,54 @@ public class StyleSwapMod : IMod
         }
         try { enabled = File.ReadAllText(settingsFile).Trim() == "1"; } catch { enabled = false; }
         ctx.Frame += Update;
+        // The game adds its screen, then computes offline progress before any frame reaches a mod.
+        // Binding when the screen is added covers that first run.
+        ctx.Tree.NodeAdded += node =>
+        {
+            if (node is not GameView) return;
+            try { Bind(); } catch (Exception e) { ctx.Log("early bind failed: " + e.Message); }
+        };
     }
 
     void Update()
     {
-        if (++frame % nodeCheckInterval == 0) EnsureToggle();
-        if (!enabled || GameAccess.IsComputingOffline) return;
+        if (++frame % nodeCheckInterval != 0) return;
+        EnsureToggle();
+        Bind();
+    }
 
+    // Subscribes to the loaded save's combat tick. The game raises it on the thread that is ticking,
+    // so the decision also runs during offline progress, where mods get no frames.
+    void Bind()
+    {
         var game = GameAccess.CurrentGame;
-        if (game == null || !game.IsSaveLoaded) return;
-        var combat = game.Entities.GetAllObjects().OfType<CombatEntity>().FirstOrDefault();
-        if (combat == null) return;
+        var combat = game != null && game.IsSaveLoaded
+            ? game.Entities.GetAllObjects().OfType<CombatEntity>().FirstOrDefault()
+            : null;
+        if (combat == boundCombat) return;
+        if (boundCombat != null) boundCombat.Action.Ticked -= OnCombatTicked;
+        boundCombat = combat;
+        decidedEnemy = null;
+        decidedStyle = null;
+        if (combat != null) combat.Action.Ticked += OnCombatTicked;
+    }
 
+    // Runs inside the game's tick. An exception here would abort that tick, and during offline
+    // progress the whole run, so a failure switches the mod off instead.
+    void OnCombatTicked(object sender, EventArgs e)
+    {
+        var combat = boundCombat;
+        if (!enabled || failed || combat == null) return;
+        try { Decide(combat); }
+        catch (Exception ex)
+        {
+            failed = true;
+            ctx.Log("game internals changed, StyleSwap disabled: " + ex.GetType().Name + ": " + ex.Message);
+        }
+    }
+
+    void Decide(CombatEntity combat)
+    {
         var action = combat.Action;
         var enemy = combat.Enemy.Enemy;
         if (action.State != CombatActionState.Fighting || enemy == null)
